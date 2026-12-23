@@ -89,7 +89,7 @@ func (p *WorkerPool[T]) Start(parent context.Context) error {
 	}()
 	go func() {
 		p.wg.Wait()
-		p.queue.Close()
+		_ = p.queue.CloseWithError()
 		p.cancel()
 		close(p.done)
 	}()
@@ -126,7 +126,8 @@ func (p *WorkerPool[T]) process(job Job[T]) {
 		err := p.handler(attemptCtx, job)
 		cancel()
 		if err == nil {
-			if p.config.Observer != nil {
+			// A failed WAL completion leaves the job recoverable after restart.
+			if completeErr := p.queue.Complete(job); completeErr == nil && p.config.Observer != nil {
 				p.config.Observer.Succeeded(job, attempt)
 			}
 			return
@@ -147,6 +148,7 @@ func (p *WorkerPool[T]) process(job Job[T]) {
 	}
 
 	entry := DeadLetter[T]{Job: job, Attempts: policy.MaxAttempts, Err: lastErr, FailedAt: time.Now()}
+	_ = p.queue.DeadLetter(job, lastErr)
 	p.config.DLQ.Add(entry)
 	if p.config.Observer != nil {
 		p.config.Observer.DeadLettered(entry)
