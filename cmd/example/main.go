@@ -2,87 +2,79 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"net/http"
-
+	"net"
+	"net/smtp"
+	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
 	"github.com/all-braws-no-brains/QGo/pkg/queue"
-	"github.com/all-braws-no-brains/QGo/pkg/utils"
-	"github.com/all-braws-no-brains/QGo/pkg/webServer"
-	"github.com/gorilla/mux"
 )
 
-type EventStatusResponse struct {
-	StatusList map[string]string `json:"statusList"`
-}
-
-// EmailHandler is an example handler for processing email-related events.
-func EmailHandler(ctx context.Context, event *queue.Event, config *utils.EmailConfig) error {
-	fmt.Printf("Processing email event: %s\n", event.ID)
-	status := "Sent"
-	err := queue.EmailEventHandler(ctx, event, config)
-	if err != nil {
-		status = "Failed"
-	}
-
-	webServer.AddEventStatus(event.ID, status)
-	return err
-}
-
-func statusHandler(w http.ResponseWriter, r *http.Request) {
-	webServer.GetEventStatuses(w, r)
+type EmailJob struct {
+	To      string
+	Subject string
+	Body    string
 }
 
 func main() {
-	// Create a new queue
-	q := queue.NewQueue()
-
-	// Create an email configuration
-	emailConfig := &utils.EmailConfig{
-		SMTPHost: "smtp.example.com",
-		Port:     "587",
-		From:     "your-email@example.com",
-		To:       "recipient@example.com",
-		Subject:  "Order Confirmation",
+	host := os.Getenv("SMTP_HOST")
+	port := os.Getenv("SMTP_PORT")
+	from := os.Getenv("SMTP_FROM")
+	to := os.Getenv("SMTP_TO")
+	password := os.Getenv("QGO_SMTP_PASSWORD")
+	if password == "" {
+		password = os.Getenv("SMTP_PASSWORD")
 	}
 
-	// Create and enqueue some events
-	event1 := &queue.Event{
-		ID:         "email-event-1",
-		Payload:    "Thank you for your order!",
-		MaxRetries: 3,
-		RetryDelay: 1 * time.Second,
-		Timeout:    5 * time.Second,
-		MaxDelay:   10 * time.Second,
-	}
-
-	q.Enqueue(event1)
-
-	// Create a worker pool with the email handler
-	workerPool := queue.NewWorkerPool(3, q, func(ctx context.Context, event *queue.Event) error {
-		return EmailHandler(ctx, event, emailConfig)
+	q := queue.NewQueue[EmailJob](100)
+	dlq := queue.NewDeadLetterQueue[EmailJob]()
+	pool, err := queue.NewWorkerPool(q, func(ctx context.Context, job queue.Job[EmailJob]) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if host == "" || port == "" || from == "" || password == "" {
+			return errors.New("set SMTP_HOST, SMTP_PORT, SMTP_FROM and QGO_SMTP_PASSWORD (or SMTP_PASSWORD)")
+		}
+		address := net.JoinHostPort(host, port)
+		auth := smtp.PlainAuth("", from, password, host)
+		message := []byte("To: " + job.Payload.To + "\r\nSubject: " + job.Payload.Subject +
+			"\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n" + job.Payload.Body)
+		return smtp.SendMail(address, auth, from, []string{job.Payload.To}, message)
+	}, queue.PoolConfig[EmailJob]{
+		Workers: 4,
+		Retry:   queue.DefaultRetryPolicy(),
+		DLQ:     dlq,
 	})
+	if err != nil {
+		panic(err)
+	}
 
-	// Channel to signal workers to stop
-	done := make(chan struct{})
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := pool.Start(context.Background()); err != nil {
+		panic(err)
+	}
 
-	// Start the worker pool
-	workerPool.Start(done)
+	if to != "" {
+		if err := q.Enqueue(ctx, queue.Job[EmailJob]{
+			ID:      "welcome-email",
+			Payload: EmailJob{To: to, Subject: "QGo example", Body: "Hello from QGo."},
+		}); err != nil {
+			fmt.Fprintln(os.Stderr, "enqueue:", err)
+		}
+	} else {
+		fmt.Println("Set SMTP_TO to enqueue the example email. Press Ctrl-C to stop.")
+	}
 
-	// Creating a new HTTP router and defining routes
-	r := mux.NewRouter()
-	r.HandleFunc("/status", statusHandler).Methods("GET")
-
-	// Start the web server in a goroutine
-	go func() {
-		webServer.StartWebServer(r)
-	}()
-
-	// Allow workers to process events for 10 seconds
-	time.Sleep(10 * time.Second)
-
-	// Shut down the worker pool
-	workerPool.Shutdown(done)
-	fmt.Println("All workers have stopped.")
+	<-ctx.Done()
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := pool.Shutdown(shutdownCtx, true); err != nil {
+		fmt.Fprintln(os.Stderr, "shutdown:", err)
+	}
+	fmt.Printf("shutdown complete; dead-lettered jobs: %d\n", dlq.Len())
 }
